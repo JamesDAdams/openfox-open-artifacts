@@ -1,6 +1,13 @@
 import { api, createHarness, readDaemon, type Harness, type OpenRequest, type WakeAnswer } from '@openartifactsai/harness-kit'
 import { parseOriginsList, resolvePluginRuntime } from './runtime.js'
 import { VIEWER_PANEL_ID } from './metadata.js'
+import {
+  extractArtifactId,
+  moveArtifactIntoWorkspace,
+  rewriteArtifactRootInText,
+  rollbackArtifactMove,
+  type RelocatedFolder,
+} from './storage.js'
 import type { PluginContext } from './types.js'
 
 export interface TrackedArtifact {
@@ -78,6 +85,7 @@ export class OpenArtifactsManager {
   private lastError: string | undefined
   private readonly attachedSessions = new Set<string>()
   private readonly sessionKeys = new Map<string, string>()
+  private readonly relocatingArtifacts = new Map<string, Promise<RelocatedFolder | null>>()
   private activeLibrarySession: ActiveLibrarySession | null = null
   private readonly artifactsBySession = new Map<string, TrackedArtifact>()
   private readonly artifactsByUrl = new Map<string, TrackedArtifact>()
@@ -148,6 +156,7 @@ export class OpenArtifactsManager {
         commands: ['open-artifacts'],
         ...(runtime ? { runtime } : {}),
         ...(settings.artifactsHome ? { home: settings.artifactsHome } : {}),
+        policy: { artifacts: 'workspace' },
         embed: { origins: settings.openfoxOrigins, mode: 'frame' },
         caps: { wake: { resume: true }, tools: 'native', library: 'own' },
         wake: (params) => this.handleWake(params as unknown as WakePayloadLike),
@@ -186,13 +195,25 @@ export class OpenArtifactsManager {
 
         if (report.change === 'created' && !report.session && this.activeLibrarySession) {
           const target = this.activeLibrarySession
-          void this.assignArtifactToSession(report.artifact.id, target.sessionId, target.workdir).then((assigned) => {
-            if (!assigned) return
+          void this.assignArtifactToSession(report.artifact.id, target.sessionId, target.workdir).then(async (assigned) => {
+            if (!assigned.assigned) return
             this.recordArtifact({
               ...tracked,
               sessionId: target.sessionId,
               ...(target.workdir ? { workdir: target.workdir } : {}),
             })
+            if (target.workdir) {
+              const moved = await this.relocateArtifactToWorkspace(report.artifact.id, target.workdir, assigned.root)
+              if (moved) {
+                this.openViewerForSession({
+                  sessionId: target.sessionId,
+                  url: report.artifact.url,
+                  viewUrl: report.artifact.viewUrl ?? viewUrl,
+                  title: report.artifact.title,
+                  workdir: target.workdir,
+                })
+              }
+            }
           })
         }
       })
@@ -235,29 +256,89 @@ export class OpenArtifactsManager {
     this.attachedSessions.add(sessionId)
   }
 
-  async assignArtifactToSession(artifactId: string, sessionId: string, workdir?: string): Promise<boolean> {
-    if (!artifactId || !sessionId) return false
+  async assignArtifactToSession(
+    artifactId: string,
+    sessionId: string,
+    workdir?: string,
+  ): Promise<{ assigned: boolean; root?: string | undefined }> {
+    if (!artifactId || !sessionId) return { assigned: false }
     try {
       await this.attachSession(sessionId, workdir)
       const sessionKey = this.sessionKeys.get(sessionId)
-      if (!sessionKey) return false
+      if (!sessionKey) return { assigned: false }
       const settings = readOpenArtifactsSettings(this.context)
       const state = await this.daemonClient.readDaemon(settings.artifactsHome)
-      if (!state?.url || !state.token) return false
+      if (!state?.url || !state.token) return { assigned: false }
       // Omit `move` so artifacts that already have an owner are never reassigned.
-      await this.daemonClient.api(state, 'artifacts.assign', {
+      const result = await this.daemonClient.api<{ artifact?: { root?: string } }>(state, 'artifacts.assign', {
         id: artifactId,
         session: sessionKey,
       })
-      return true
+      const root = typeof result?.artifact?.root === 'string' ? result.artifact.root : undefined
+      return { assigned: true, ...(root ? { root } : {}) }
     } catch (error) {
       this.context.logger.debug('Failed to auto-assign Open Artifacts artifact to session', {
         artifactId,
         sessionId,
         error: String(error),
       })
-      return false
+      return { assigned: false }
     }
+  }
+
+  async relocateArtifactToWorkspace(
+    artifactId: string,
+    workdir: string | undefined,
+    knownRoot?: string,
+  ): Promise<RelocatedFolder | null> {
+    if (!artifactId || !workdir?.trim()) return null
+    const existing = this.relocatingArtifacts.get(artifactId)
+    if (existing) return existing
+
+    const task = (async (): Promise<RelocatedFolder | null> => {
+      try {
+        const settings = readOpenArtifactsSettings(this.context)
+        const state = await this.daemonClient.readDaemon(settings.artifactsHome)
+        if (!state?.url || !state.token) return null
+
+        let sourceRoot = knownRoot
+        if (!sourceRoot) {
+          const info = await this.daemonClient.api<{ root?: string }>(state, 'artifact', undefined, {
+            method: 'GET',
+            query: { id: artifactId },
+          })
+          if (typeof info?.root === 'string') sourceRoot = info.root
+        }
+        if (!sourceRoot) return null
+
+        const moved = moveArtifactIntoWorkspace(sourceRoot, workdir)
+        if (!moved) return null
+
+        try {
+          await this.daemonClient.api(state, 'artifacts.relocate', {
+            id: artifactId,
+            folder: moved.newRoot,
+          })
+        } catch (error) {
+          rollbackArtifactMove(moved)
+          throw error
+        }
+
+        return moved
+      } catch (error) {
+        this.context.logger.debug('Failed to relocate Open Artifacts artifact into project workspace', {
+          artifactId,
+          workdir,
+          error: String(error),
+        })
+        return null
+      } finally {
+        this.relocatingArtifacts.delete(artifactId)
+      }
+    })()
+
+    this.relocatingArtifacts.set(artifactId, task)
+    return task
   }
 
   async updateSessionStatus(sessionId: string, status: 'running' | 'idle'): Promise<void> {
@@ -296,7 +377,18 @@ export class OpenArtifactsManager {
       return 'queued'
     }
 
-    const queued = this.context.interactions?.queueMessage?.(sessionId, text, {
+    let messageText = text
+    const sessionWorkdir =
+      payload.workspace ?? this.context.interactions?.getSessionSummary(sessionId)?.workdir ?? undefined
+    const artifactId = extractArtifactId(payload.url) ?? extractArtifactId(/Artifact root:\s*\S+[\s\S]*?(https?:\/\/\S+\/a\/[^\s.)]+)/.exec(text)?.[1])
+    if (artifactId && sessionWorkdir) {
+      const moved = await this.relocateArtifactToWorkspace(artifactId, sessionWorkdir)
+      if (moved) {
+        messageText = rewriteArtifactRootInText(messageText, moved.oldRoot, moved.newRoot)
+      }
+    }
+
+    const queued = this.context.interactions?.queueMessage?.(sessionId, messageText, {
       priority: 'asap',
       messageKind: 'user',
     })
@@ -451,6 +543,7 @@ export class OpenArtifactsManager {
     this.connected = false
     this.attachedSessions.clear()
     this.sessionKeys.clear()
+    this.relocatingArtifacts.clear()
     this.activeLibrarySession = null
   }
 }

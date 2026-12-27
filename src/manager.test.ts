@@ -1,3 +1,6 @@
+import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
 import { describe, expect, it, vi } from 'vitest'
 import { OpenArtifactsManager, isOwnerWake } from './manager.js'
 import { register, deactivate } from './index.js'
@@ -271,6 +274,137 @@ describe('openfox-open-artifacts', () => {
     } finally {
       if (prevBin === undefined) delete process.env['OPEN_ARTIFACTS_DAEMON_BIN']
       else process.env['OPEN_ARTIFACTS_DAEMON_BIN'] = prevBin
+    }
+  })
+
+  it('declares workspace policy, relocates newly created library artifacts into <project>/artifacts/, and rewrites wake paths', async () => {
+    const homeDir = mkdtempSync(join(tmpdir(), 'oa-mgr-home-'))
+    const projectDir = mkdtempSync(join(tmpdir(), 'oa-mgr-proj-'))
+    const artifactSrc = join(homeDir, 'untitled-slides-5')
+    mkdirSync(artifactSrc, { recursive: true })
+    writeFileSync(join(artifactSrc, '.artifact.json'), JSON.stringify({ id: 'art_wake' }), 'utf8')
+
+    const prevBin = process.env['OPEN_ARTIFACTS_DAEMON_BIN']
+    process.env['OPEN_ARTIFACTS_DAEMON_BIN'] = '/usr/bin/true'
+
+    try {
+      const artifactListeners: Array<(report: Record<string, unknown>) => void> = []
+      const attachMock = vi.fn(async () => ({ key: 'openfox:sess-ws', inbox: [] }))
+      const apiMock = vi.fn(async (_state: unknown, route: string) => {
+        if (route === 'artifacts.assign') {
+          return { artifact: { id: 'art_wake', root: artifactSrc }, delivered: [] }
+        }
+        if (route === 'artifact') {
+          return { id: 'art_wake', root: artifactSrc }
+        }
+        return { ok: true }
+      })
+      const readDaemonMock = vi.fn(async () => ({
+        url: 'http://127.0.0.1:4800',
+        token: 'secret-token',
+        pid: 1234,
+        version: '0.38.1',
+      }))
+      const queueMessageMock = vi.fn(() => true)
+      const ctx = makeContext({
+        interactions: {
+          answerQuestion: vi.fn(() => false),
+          confirmPath: vi.fn(() => false),
+          resumeWorkflow: vi.fn(() => false),
+          getSessionSummary: vi.fn(() => ({
+            sessionId: 'sess-ws',
+            title: 'Project Session',
+            workdir: projectDir,
+            projectId: 'proj-1',
+          })),
+          queueMessage: queueMessageMock,
+        },
+      })
+      let capturedOptions: Record<string, unknown> | undefined
+      const fakeFactory = vi.fn(async (opts: Record<string, unknown>) => {
+        capturedOptions = opts
+        return {
+          connected: true,
+          attach: attachMock,
+          on: (event: string, listener: (report: Record<string, unknown>) => void) => {
+            if (event === 'artifact') artifactListeners.push(listener)
+            return () => {}
+          },
+          close: vi.fn(),
+        }
+      }) as unknown as typeof import('@openartifactsai/harness-kit').createHarness
+
+      const manager = new OpenArtifactsManager(ctx, fakeFactory, {
+        readDaemon: readDaemonMock as unknown as typeof import('@openartifactsai/harness-kit').readDaemon,
+        api: apiMock as unknown as typeof import('@openartifactsai/harness-kit').api,
+      })
+
+      await manager.openHomeInSidePanel({ sessionId: 'sess-ws', workdir: projectDir, projectId: 'proj-1' })
+
+      expect(capturedOptions?.['policy']).toEqual({ artifacts: 'workspace' })
+
+      // Simulate brand-new unowned artifact created in ~/OpenArtifacts/
+      artifactListeners[0]?.({
+        change: 'created',
+        session: null,
+        workspace: null,
+        artifact: {
+          id: 'art_wake',
+          url: 'open-artifacts://artifact/art_wake',
+          title: 'Untitled Slides',
+          type: 'slides',
+          viewUrl: 'http://127.0.0.1:4800/a/art_wake',
+          updatedAt: new Date().toISOString(),
+        },
+      })
+      await new Promise((resolve) => setTimeout(resolve, 20))
+
+      const expectedTarget = join(projectDir, 'artifacts', 'untitled-slides-5')
+      expect(existsSync(expectedTarget)).toBe(true)
+      expect(existsSync(artifactSrc)).toBe(false)
+      expect(apiMock).toHaveBeenCalledWith(
+        expect.anything(),
+        'artifacts.relocate',
+        { id: 'art_wake', folder: expectedTarget },
+      )
+      // Viewer reopened after relocate
+      expect(ctx.openPanel).toHaveBeenCalledWith(VIEWER_PANEL_ID, {
+        sessionId: 'sess-ws',
+        context: { workdir: projectDir },
+        state: {
+          title: 'Untitled Slides',
+          url: 'http://127.0.0.1:4800/a/art_wake',
+          artifactUrl: 'open-artifacts://artifact/art_wake',
+        },
+      })
+
+      // Also verify handleWake rewrites the old path if an older un-relocated artifact wakes the session
+      const wakeSrc = join(homeDir, 'legacy-deck')
+      mkdirSync(wakeSrc, { recursive: true })
+      writeFileSync(join(wakeSrc, '.artifact.json'), JSON.stringify({ id: 'art_legacy' }), 'utf8')
+      apiMock.mockImplementationOnce(async () => ({ id: 'art_legacy', root: wakeSrc }))
+      apiMock.mockImplementationOnce(async () => ({ ok: true }))
+
+      const result = await manager.handleWake({
+        session: 'sess-ws',
+        url: 'open-artifacts://artifact/art_legacy',
+        text: `Fix this.\nArtifact root:\n${wakeSrc}. View it: http://127.0.0.1:4800/a/art_legacy.`,
+        source: { from: { kind: 'owner' } },
+      })
+
+      expect(result).toBe('delivered')
+      const expectedWakeTarget = join(projectDir, 'artifacts', 'legacy-deck')
+      expect(existsSync(expectedWakeTarget)).toBe(true)
+      expect(queueMessageMock).toHaveBeenCalledWith(
+        'sess-ws',
+        expect.stringContaining(expectedWakeTarget),
+        { priority: 'asap', messageKind: 'user' },
+      )
+    } finally {
+      if (prevBin === undefined) delete process.env['OPEN_ARTIFACTS_DAEMON_BIN']
+      else process.env['OPEN_ARTIFACTS_DAEMON_BIN'] = prevBin
+      rmSync(homeDir, { recursive: true, force: true })
+      rmSync(projectDir, { recursive: true, force: true })
     }
   })
 })
