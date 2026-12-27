@@ -1,0 +1,46 @@
+{
+  "name": "openfox-open-artifacts",
+  "version": "0.1.0",
+  "description": "Integrates Open Artifacts (slides, UI designs, whiteboards, sheets, dashboards, docs, motion, design systems) directly into OpenFox conversations with a live side-by-side viewer and comment wake loop.",
+  "type": "module",
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "files": [
+    "dist",
+    "README.md"
+  ],
+  "openfox": {
+    "apiVersion": 2,
+    "entry": "./dist/index.js",
+    "displayName": "Open Artifacts",
+    "icon": "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"#2f5bb7\" stroke-width=\"1.75\" stroke-linecap=\"round\" stroke-linejoin=\"round\"><path d=\"M8.51 17.57L8.46 17.58A2.75 2.75 0 0 1 5.27 15.35L3.89 7.47A2.75 2.75 0 0 1 6.12 4.29L11.04 3.42A2.75 2.75 0 0 1 14.23 5.65L14.41 6.71\"/><path d=\"M12.71 6.47L17.67 7.16A2.75 2.75 0 0 1 20.01 10.27L18.89 18.19A2.75 2.75 0 0 1 15.79 20.53L10.83 19.84A2.75 2.75 0 0 1 8.49 16.73L9.61 8.81A2.75 2.75 0 0 1 12.71 6.47Z\"/><circle cx=\"14.25\" cy=\"13.5\" r=\"1.5\" fill=\"#2f5bb7\" stroke=\"none\"/></svg>",
+    "description": "Create, edit, comment on, and preview rich artifacts (designs, slides, whiteboards, docs, sheets, dashboards, motion) right beside your OpenFox conversation.",
+    "capabilities": [
+      "tools",
+      "commands",
+      "skills",
+      "ui",
+      "rpc",
+      "hooks",
+      "settings",
+      "notifications"
+    ],
+    "timeoutMs": 60000
+  },
+  "scripts": {
+    "build": "tsup",
+    "test": "vitest run",
+    "typecheck": "tsc --noEmit"
+  },
+  "dependencies": {
+    "@openartifactsai/cli": "^0.38.1",
+    "@openartifactsai/harness-kit": "^0.38.1"
+  },
+  "devDependencies": {
+    "@types/node": "^22.13.0",
+    "tsup": "^8.4.0",
+    "typescript": "^5.7.3",
+    "vitest": "^3.0.0"
+  },
+  "license": "MIT"
+}
