@@ -150,4 +150,127 @@ describe('openfox-open-artifacts', () => {
     }
     deactivate()
   })
+
+  it('attaches the active session with its title when opening the library and auto-assigns new unowned artifacts', async () => {
+    const artifactListeners: Array<(report: Record<string, unknown>) => void> = []
+    const attachMock = vi.fn(async () => ({ key: 'openfox:sess-lib', inbox: [] }))
+    const apiMock = vi.fn(async () => ({ artifact: { id: 'art-1' }, delivered: [] }))
+    const readDaemonMock = vi.fn(async () => ({
+      url: 'http://127.0.0.1:43123',
+      token: 'secret-token',
+      pid: 1234,
+      version: '0.38.1',
+    }))
+
+    const ctx = makeContext({
+      interactions: {
+        answerQuestion: vi.fn(() => false),
+        confirmPath: vi.fn(() => false),
+        resumeWorkflow: vi.fn(() => false),
+        getSessionSummary: vi.fn(() => ({
+          sessionId: 'sess-lib',
+          title: 'Display session menu buttons in split pane',
+          workdir: '/repo',
+          projectId: 'proj-1',
+        })),
+        queueMessage: vi.fn(() => true),
+      },
+    })
+
+    const fakeFactory = vi.fn(async () => ({
+      connected: true,
+      attach: attachMock,
+      on: (event: string, listener: (report: Record<string, unknown>) => void) => {
+        if (event === 'artifact') artifactListeners.push(listener)
+        return () => {}
+      },
+      close: vi.fn(),
+    })) as unknown as typeof import('@openartifactsai/harness-kit').createHarness
+
+    const prevBin = process.env['OPEN_ARTIFACTS_DAEMON_BIN']
+    process.env['OPEN_ARTIFACTS_DAEMON_BIN'] = '/usr/bin/true'
+    try {
+      const manager = new OpenArtifactsManager(ctx, fakeFactory, {
+        readDaemon: readDaemonMock as unknown as typeof import('@openartifactsai/harness-kit').readDaemon,
+        api: apiMock as unknown as typeof import('@openartifactsai/harness-kit').api,
+      })
+
+      const url = await manager.openHomeInSidePanel({
+        sessionId: 'sess-lib',
+        workdir: '/repo',
+        projectId: 'proj-1',
+      })
+
+      expect(url).toBe('http://127.0.0.1:43123')
+      expect(attachMock).toHaveBeenCalledWith({
+        session: 'sess-lib',
+        workspace: '/repo',
+        title: 'Display session menu buttons in split pane',
+      })
+      expect(ctx.openPanel).toHaveBeenCalledWith(VIEWER_PANEL_ID, {
+        sessionId: 'sess-lib',
+        context: { workdir: '/repo', projectId: 'proj-1' },
+        state: { title: 'Open Artifacts Library', url: 'http://127.0.0.1:43123' },
+      })
+
+      // Simulate creating a brand-new unowned artifact inside the Library iframe
+      expect(artifactListeners).toHaveLength(1)
+      artifactListeners[0]?.({
+        change: 'created',
+        session: null,
+        workspace: null,
+        artifact: {
+          id: 'art-1',
+          url: 'open-artifacts://artifact/art-1',
+          title: 'Untitled Slides',
+          type: 'slides',
+          viewUrl: 'http://127.0.0.1:43123/a/art-1',
+          updatedAt: new Date().toISOString(),
+        },
+      })
+
+      await new Promise((resolve) => setTimeout(resolve, 10))
+
+      expect(apiMock).toHaveBeenCalledWith(
+        expect.objectContaining({ url: 'http://127.0.0.1:43123', token: 'secret-token' }),
+        'artifacts.assign',
+        { id: 'art-1', session: 'openfox:sess-lib' },
+      )
+      expect(manager.getSessionArtifact('sess-lib')?.url).toBe('open-artifacts://artifact/art-1')
+
+      // Already-owned or merely updated artifacts must not be reassigned
+      apiMock.mockClear()
+      artifactListeners[0]?.({
+        change: 'updated',
+        session: null,
+        workspace: null,
+        artifact: {
+          id: 'art-2',
+          url: 'open-artifacts://artifact/art-2',
+          title: 'Existing Deck',
+          type: 'slides',
+          viewUrl: 'http://127.0.0.1:43123/a/art-2',
+          updatedAt: new Date().toISOString(),
+        },
+      })
+      artifactListeners[0]?.({
+        change: 'created',
+        session: 'other-session',
+        workspace: '/other',
+        artifact: {
+          id: 'art-3',
+          url: 'open-artifacts://artifact/art-3',
+          title: 'Other Deck',
+          type: 'slides',
+          viewUrl: 'http://127.0.0.1:43123/a/art-3',
+          updatedAt: new Date().toISOString(),
+        },
+      })
+      await new Promise((resolve) => setTimeout(resolve, 10))
+      expect(apiMock).not.toHaveBeenCalled()
+    } finally {
+      if (prevBin === undefined) delete process.env['OPEN_ARTIFACTS_DAEMON_BIN']
+      else process.env['OPEN_ARTIFACTS_DAEMON_BIN'] = prevBin
+    }
+  })
 })

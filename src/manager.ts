@@ -1,4 +1,4 @@
-import { createHarness, readDaemon, type Harness, type OpenRequest, type WakeAnswer } from '@openartifactsai/harness-kit'
+import { api, createHarness, readDaemon, type Harness, type OpenRequest, type WakeAnswer } from '@openartifactsai/harness-kit'
 import { parseOriginsList, resolvePluginRuntime } from './runtime.js'
 import { VIEWER_PANEL_ID } from './metadata.js'
 import type { PluginContext } from './types.js'
@@ -60,12 +60,25 @@ export function isOwnerWake(payload: WakePayloadLike): boolean {
   return kind === 'owner'
 }
 
+export interface DaemonApiClient {
+  readDaemon: typeof readDaemon
+  api: typeof api
+}
+
+interface ActiveLibrarySession {
+  sessionId: string
+  workdir?: string | undefined
+  openedAt: number
+}
+
 export class OpenArtifactsManager {
   private harness: Harness | null = null
   private connectPromise: Promise<Harness> | null = null
   private connected = false
   private lastError: string | undefined
   private readonly attachedSessions = new Set<string>()
+  private readonly sessionKeys = new Map<string, string>()
+  private activeLibrarySession: ActiveLibrarySession | null = null
   private readonly artifactsBySession = new Map<string, TrackedArtifact>()
   private readonly artifactsByUrl = new Map<string, TrackedArtifact>()
   private readonly pendingCountsBySession = new Map<string, number>()
@@ -73,6 +86,7 @@ export class OpenArtifactsManager {
   constructor(
     private readonly context: PluginContext,
     private readonly factory: typeof createHarness = createHarness,
+    private readonly daemonClient: DaemonApiClient = { readDaemon, api },
   ) {}
 
   getStatus(): {
@@ -169,6 +183,18 @@ export class OpenArtifactsManager {
           updatedAt: report.artifact.updatedAt,
         }
         this.recordArtifact(tracked)
+
+        if (report.change === 'created' && !report.session && this.activeLibrarySession) {
+          const target = this.activeLibrarySession
+          void this.assignArtifactToSession(report.artifact.id, target.sessionId, target.workdir).then((assigned) => {
+            if (!assigned) return
+            this.recordArtifact({
+              ...tracked,
+              sessionId: target.sessionId,
+              ...(target.workdir ? { workdir: target.workdir } : {}),
+            })
+          })
+        }
       })
 
       this.harness = instance
@@ -197,8 +223,41 @@ export class OpenArtifactsManager {
   async attachSession(sessionId: string, workdir?: string): Promise<void> {
     if (!sessionId || this.attachedSessions.has(sessionId)) return
     const harness = await this.ensureHarness()
-    await harness.attach({ session: sessionId, ...(workdir ? { workspace: workdir } : {}) })
+    const summaryTitle = this.context.interactions?.getSessionSummary(sessionId)?.title?.trim()
+    const attached = await harness.attach({
+      session: sessionId,
+      ...(workdir ? { workspace: workdir } : {}),
+      ...(summaryTitle ? { title: summaryTitle } : {}),
+    })
+    if (attached && typeof attached.key === 'string' && attached.key) {
+      this.sessionKeys.set(sessionId, attached.key)
+    }
     this.attachedSessions.add(sessionId)
+  }
+
+  async assignArtifactToSession(artifactId: string, sessionId: string, workdir?: string): Promise<boolean> {
+    if (!artifactId || !sessionId) return false
+    try {
+      await this.attachSession(sessionId, workdir)
+      const sessionKey = this.sessionKeys.get(sessionId)
+      if (!sessionKey) return false
+      const settings = readOpenArtifactsSettings(this.context)
+      const state = await this.daemonClient.readDaemon(settings.artifactsHome)
+      if (!state?.url || !state.token) return false
+      // Omit `move` so artifacts that already have an owner are never reassigned.
+      await this.daemonClient.api(state, 'artifacts.assign', {
+        id: artifactId,
+        session: sessionKey,
+      })
+      return true
+    } catch (error) {
+      this.context.logger.debug('Failed to auto-assign Open Artifacts artifact to session', {
+        artifactId,
+        sessionId,
+        error: String(error),
+      })
+      return false
+    }
   }
 
   async updateSessionStatus(sessionId: string, status: 'running' | 'idle'): Promise<void> {
@@ -298,6 +357,15 @@ export class OpenArtifactsManager {
       (options.sessionId ? this.artifactsBySession.get(options.sessionId)?.title : undefined) ??
       'Open Artifacts'
 
+    if (options.sessionId) {
+      void this.attachSession(options.sessionId, options.workdir).catch((error) => {
+        this.context.logger.debug('Failed to attach OpenFox session when opening artifact viewer', {
+          sessionId: options.sessionId,
+          error: String(error),
+        })
+      })
+    }
+
     this.context.openPanel(VIEWER_PANEL_ID, {
       ...(options.sessionId ? { sessionId: options.sessionId } : {}),
       context: {
@@ -316,10 +384,10 @@ export class OpenArtifactsManager {
   async getHomeUrl(): Promise<string> {
     const settings = readOpenArtifactsSettings(this.context)
     const home = settings.artifactsHome
-    let state = await readDaemon(home)
+    let state = await this.daemonClient.readDaemon(home)
     if (!state?.url) {
       await this.ensureHarness()
-      state = await readDaemon(home)
+      state = await this.daemonClient.readDaemon(home)
     }
     if (!state?.url) {
       throw new Error('Open Artifacts daemon is not running.')
@@ -333,6 +401,24 @@ export class OpenArtifactsManager {
     workdir?: string | undefined
     projectId?: string | undefined
   }): Promise<string> {
+    if (options.sessionId) {
+      this.activeLibrarySession = {
+        sessionId: options.sessionId,
+        workdir: options.workdir,
+        openedAt: Date.now(),
+      }
+      try {
+        await this.attachSession(options.sessionId, options.workdir)
+      } catch (error) {
+        this.context.logger.debug('Failed to attach OpenFox session when opening Open Artifacts Library', {
+          sessionId: options.sessionId,
+          error: String(error),
+        })
+      }
+    } else {
+      this.activeLibrarySession = null
+    }
+
     const homeUrl = await this.getHomeUrl()
     if (!this.context.openPanel) return homeUrl
     this.context.openPanel(VIEWER_PANEL_ID, {
@@ -364,5 +450,7 @@ export class OpenArtifactsManager {
     this.connectPromise = null
     this.connected = false
     this.attachedSessions.clear()
+    this.sessionKeys.clear()
+    this.activeLibrarySession = null
   }
 }
