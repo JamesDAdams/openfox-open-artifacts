@@ -98,6 +98,15 @@ export type DeclarativeNode =
     }
   | { type: 'callout'; tone?: PluginBadgeTone; title?: LocalizedString; text: LocalizedString; icon?: string }
 
+export interface PluginUiPanelProxyPolicy {
+  /** `/api/` namespaces served by the Open Artifacts daemon, relayed through the OpenFox proxy. */
+  apiPrefixes?: string[]
+  /** Loopback names of the daemon's type servers and artifact frames, same scheme and port. */
+  hostPatterns?: string[]
+  /** The daemon only accepts writes from its own origin: present the proxied request as such. */
+  sameOriginWrites?: boolean
+}
+
 export interface PluginUiPanel {
   id: string
   title: LocalizedString
@@ -110,6 +119,7 @@ export interface PluginUiPanel {
   url?: string
   allowDirectLoopback?: boolean
   sandbox?: PluginIframeSandboxToken[]
+  proxy?: PluginUiPanelProxyPolicy
 }
 
 export interface PluginSettingsField {
