@@ -270,6 +270,16 @@ export function register(registry: PluginRegistry): void {
     kind: 'iframe',
     allowDirectLoopback: true,
     sandbox: ['allow-scripts', 'allow-forms', 'allow-same-origin', 'allow-downloads', 'allow-popups'],
+    // Remote browsers read the Shell through the OpenFox proxy: the daemon's own
+    // `/api/open-artifacts.*` calls and the editor URL boot returns
+    // (`<label>.type.localhost`, `<id>.frame.localhost`, same port) must go back
+    // to the daemon instead of OpenFox or the reader's machine. Nothing else is
+    // relayed, and no daemon credential is ever sent.
+    proxy: {
+      apiPrefixes: ['/api/open-artifacts.'],
+      hostPatterns: ['*.type.localhost', '*.frame.localhost'],
+      sameOriginWrites: true,
+    },
   })
 
   // Side-by-side library panel
